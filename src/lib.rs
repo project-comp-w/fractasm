@@ -1,43 +1,23 @@
 use wasm_bindgen::prelude::*;
 
-// HSL to RGB conversion — hue in [0,360), s and l in [0,1]
-fn hsl_to_rgb(h: f64, s: f64, l: f64) -> (u8, u8, u8) {
-    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
-    let h_ = h / 60.0;
-    let x = c * (1.0 - (h_ % 2.0 - 1.0).abs());
-    let (r1, g1, b1) = if h_ < 1.0 {
-        (c, x, 0.0)
-    } else if h_ < 2.0 {
-        (x, c, 0.0)
-    } else if h_ < 3.0 {
-        (0.0, c, x)
-    } else if h_ < 4.0 {
-        (0.0, x, c)
-    } else if h_ < 5.0 {
-        (x, 0.0, c)
-    } else {
-        (c, 0.0, x)
-    };
-    let m = l - c / 2.0;
-    (
-        ((r1 + m) * 255.0) as u8,
-        ((g1 + m) * 255.0) as u8,
-        ((b1 + m) * 255.0) as u8,
-    )
-}
-
-// Maps escape iteration count to an RGBA color using smooth HSL palette.
-// Points inside the set (iter == max_iter) are rendered black.
+// Inigo Quilez cosine palette — any two t values close together produce
+// visually similar colors, so rapidly-varying escape times (e.g. Burning Ship
+// near its boundary) produce coherent texture rather than random-pixel noise.
+//
+// Palette cycles every 32 smooth-iterations:
+//   t=0.00 → red · t=0.25 → indigo · t=0.50 → cyan · t=0.75 → lime
 #[inline]
-fn iter_to_rgba(iter: u32, max_iter: u32) -> (u8, u8, u8, u8) {
+fn smooth_color(iter: u32, max_iter: u32, zr: f64, zi: f64) -> (u8, u8, u8, u8) {
     if iter == max_iter {
         return (0, 0, 0, 255);
     }
-    // Smooth hue cycling: shift by 240° so the set boundary starts blue
-    let t = iter as f64 / max_iter as f64;
-    let hue = (240.0 + t * 300.0) % 360.0;
-    let lightness = 0.5 * t.sqrt();
-    let (r, g, b) = hsl_to_rgb(hue, 1.0, 0.1 + lightness);
+    let log_zn = (zr * zr + zi * zi).ln() * 0.5;
+    let nu     = (log_zn / std::f64::consts::LN_2).ln() / std::f64::consts::LN_2;
+    let t      = ((iter as f64 + 1.0 - nu) % 32.0) / 32.0;
+    let tau    = 2.0 * std::f64::consts::PI;
+    let r = ((0.5 + 0.5 * (tau * (t + 0.000)).cos()) * 255.0) as u8;
+    let g = ((0.5 + 0.5 * (tau * (t + 0.333)).cos()) * 255.0) as u8;
+    let b = ((0.5 + 0.5 * (tau * (t + 0.667)).cos()) * 255.0) as u8;
     (r, g, b, 255)
 }
 
@@ -63,28 +43,51 @@ pub fn render_mandelbrot(
         let ci = y_min + py as f64 * dy;
         for px in 0..width {
             let cr = x_min + px as f64 * dx;
+            let idx = ((py * width + px) * 4) as usize;
+
+            // Skip main cardioid — accounts for ~40% of pixels in the default view.
+            let q = (cr - 0.25) * (cr - 0.25) + ci * ci;
+            if q * (q + (cr - 0.25)) <= 0.25 * ci * ci {
+                buf[idx + 3] = 255;
+                continue;
+            }
+            // Skip period-2 bulb.
+            if (cr + 1.0) * (cr + 1.0) + ci * ci <= 0.0625 {
+                buf[idx + 3] = 255;
+                continue;
+            }
 
             let mut zr = 0.0f64;
             let mut zi = 0.0f64;
             let mut iter = 0u32;
+            // Periodicity check: if the orbit revisits a stored point it has entered
+            // a cycle and will never escape — mark as inside the set immediately.
+            let mut zr_ref = 0.0f64;
+            let mut zi_ref = 0.0f64;
+            let mut period_ctr = 0u32;
 
             while iter < max_iter {
                 let zr2 = zr * zr;
                 let zi2 = zi * zi;
-                if zr2 + zi2 > 4.0 {
-                    break;
-                }
+                if zr2 + zi2 > 4.0 { break; }
                 zi = 2.0 * zr * zi + ci;
                 zr = zr2 - zi2 + cr;
                 iter += 1;
+
+                period_ctr += 1;
+                if period_ctr == 20 {
+                    if (zr - zr_ref).abs() < 1e-10 && (zi - zi_ref).abs() < 1e-10 {
+                        iter = max_iter;
+                        break;
+                    }
+                    zr_ref = zr;
+                    zi_ref = zi;
+                    period_ctr = 0;
+                }
             }
 
-            let idx = ((py * width + px) * 4) as usize;
-            let (r, g, b, a) = iter_to_rgba(iter, max_iter);
-            buf[idx] = r;
-            buf[idx + 1] = g;
-            buf[idx + 2] = b;
-            buf[idx + 3] = a;
+            let (r, g, b, a) = smooth_color(iter, max_iter, zr, zi);
+            buf[idx] = r; buf[idx + 1] = g; buf[idx + 2] = b; buf[idx + 3] = a;
         }
     }
 
@@ -120,20 +123,32 @@ pub fn render_burning_ship(
             let mut zi = 0.0f64;
             let mut iter = 0u32;
 
+            let mut zr_ref = 0.0f64;
+            let mut zi_ref = 0.0f64;
+            let mut period_ctr = 0u32;
+
             while iter < max_iter {
                 let zr2 = zr * zr;
                 let zi2 = zi * zi;
-                if zr2 + zi2 > 4.0 {
-                    break;
-                }
-                // Burning Ship: absolute values before iterating
-                zi = (2.0 * zr.abs() * zi.abs()) + ci;
+                if zr2 + zi2 > 4.0 { break; }
+                zi = 2.0 * zr.abs() * zi.abs() + ci;
                 zr = zr2 - zi2 + cr;
                 iter += 1;
+
+                period_ctr += 1;
+                if period_ctr == 20 {
+                    if (zr - zr_ref).abs() < 1e-10 && (zi - zi_ref).abs() < 1e-10 {
+                        iter = max_iter;
+                        break;
+                    }
+                    zr_ref = zr;
+                    zi_ref = zi;
+                    period_ctr = 0;
+                }
             }
 
             let idx = ((py * width + px) * 4) as usize;
-            let (r, g, b, a) = iter_to_rgba(iter, max_iter);
+            let (r, g, b, a) = smooth_color(iter, max_iter, zr, zi);
             buf[idx] = r;
             buf[idx + 1] = g;
             buf[idx + 2] = b;

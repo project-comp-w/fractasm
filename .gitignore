@@ -1,0 +1,24 @@
+# Rust build artifacts
+/target/
+
+# wasm-pack generated output — rebuild with: wasm-pack build --target web --out-dir web/pkg
+/web/pkg/
+
+# Node (npx serve, etc.)
+node_modules/
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editors
+.vscode/settings.json
+.idea/
+*.iml
+*.suo
+*.user
+
+# Env / secrets
+.env
+.env.local

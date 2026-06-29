@@ -1,25 +1,42 @@
-// ─── Wasm init ───────────────────────────────────────────────────────────────
-// wasm-pack generates pkg/fractal_wasm.js (ES module) alongside the .wasm file.
-let wasmRenderMandelbrot = null;
-let wasmRenderBurningShip = null;
+// ─── Worker pool ──────────────────────────────────────────────────────────────
+// Workers are created once at boot and reused across renders.
+// Wasm worker: 1 thread (wasm is fast enough; avoids complex shared-memory setup)
+// JS workers:  one per logical CPU core → parallel row stripes → N× speedup
 
-async function loadWasm() {
+const NUM_JS_WORKERS = navigator.hardwareConcurrency || 4;
+let wasmWorker    = null;
+let jsWorkers     = [];
+let wasmAvail     = false;
+let wasmResolve   = null; // pending render promise resolver
+
+function initWorkers() {
   try {
-    const mod = await import('./pkg/fractal_wasm.js');
-    await mod.default(); // initialises the wasm binary
-    wasmRenderMandelbrot  = mod.render_mandelbrot;
-    wasmRenderBurningShip = mod.render_burning_ship;
-    document.getElementById('btn-wasm').disabled = false;
-    console.log('[wasm] module loaded');
-  } catch (e) {
-    console.warn('[wasm] could not load module — Wasm button disabled', e);
+    wasmWorker = new Worker('./wasm-worker.js', { type: 'module' });
+
+    // Single persistent handler — routes by message type so it is never overwritten.
+    wasmWorker.onmessage = ({ data }) => {
+      if (data.type === 'ready') {
+        wasmAvail = true;
+        document.getElementById('btn-wasm').disabled = false;
+      } else if (data.type === 'result' && wasmResolve) {
+        const resolve = wasmResolve;
+        wasmResolve = null;
+        resolve(data);
+      }
+    };
+
+    wasmWorker.onerror = () => {
+      wasmAvail = false;
+      document.getElementById('btn-wasm').disabled = true;
+    };
+  } catch {
     document.getElementById('btn-wasm').disabled = true;
-    document.getElementById('btn-wasm').title =
-      'Compile the project first: wasm-pack build --target web --out-dir web/pkg';
   }
+
+  jsWorkers = Array.from({ length: NUM_JS_WORKERS }, () => new Worker('./js-worker.js'));
 }
 
-// ─── Viewport state ──────────────────────────────────────────────────────────
+// ─── Viewport ─────────────────────────────────────────────────────────────────
 const DEFAULTS = {
   mandelbrot:   { xMin: -2.5, xMax: 1.0,  yMin: -1.2, yMax: 1.2  },
   burning_ship: { xMin: -2.5, xMax: 1.5,  yMin: -2.0, yMax: 0.5  },
@@ -27,238 +44,248 @@ const DEFAULTS = {
 
 let viewport = { ...DEFAULTS.mandelbrot };
 
+function getFractal() { return document.getElementById('fractal-select').value; }
+
 function resetViewport() {
-  const fractal = document.getElementById('fractal-select').value;
-  viewport = { ...DEFAULTS[fractal] };
-  updateViewportInfo();
+  viewport = { ...DEFAULTS[getFractal()] };
+  updateOverlay();
 }
 
-function updateViewportInfo() {
-  document.getElementById('info-xmin').textContent = viewport.xMin.toFixed(6);
-  document.getElementById('info-xmax').textContent = viewport.xMax.toFixed(6);
-  document.getElementById('info-ymin').textContent = viewport.yMin.toFixed(6);
-  document.getElementById('info-ymax').textContent = viewport.yMax.toFixed(6);
+function updateOverlay() {
+  document.getElementById('viewport-info').textContent =
+    `x [${viewport.xMin.toFixed(4)}, ${viewport.xMax.toFixed(4)}]  ` +
+    `y [${viewport.yMin.toFixed(4)}, ${viewport.yMax.toFixed(4)}]`;
 }
 
-// ─── Canvas helpers ───────────────────────────────────────────────────────────
-function getCanvas() { return document.getElementById('fractal-canvas'); }
+// ─── Benchmark display ────────────────────────────────────────────────────────
+const bench = { wasm: null, js: null };
+const HINT  = `scroll → zoom  ·  arrastrar → pan  ·  doble clic → zoom 2×`;
 
-function resizeCanvas() {
-  const canvas = getCanvas();
-  canvas.width  = parseInt(document.getElementById('width-input').value,  10);
-  canvas.height = parseInt(document.getElementById('height-input').value, 10);
+function setBenchInfo(mode, ms) {
+  bench[mode] = ms;
+  const parts = [];
+  if (bench.wasm !== null) parts.push(`wasm ${bench.wasm.toFixed(1)} ms`);
+  if (bench.js   !== null) parts.push(`js ${bench.js.toFixed(1)} ms (${NUM_JS_WORKERS} workers)`);
+  if (bench.wasm !== null && bench.js !== null) {
+    const r = bench.js / bench.wasm;
+    if      (r > 1.05) parts.push(`${r.toFixed(2)}× más rápido con wasm`);
+    else if (r < 0.95) parts.push(`${(1/r).toFixed(2)}× más rápido con js`);
+    else               parts.push('rendimiento similar');
+  }
+  document.getElementById('bench-info').textContent = parts.join('  ·  ');
+}
+
+// ─── Canvas ───────────────────────────────────────────────────────────────────
+const canvas = document.getElementById('fractal-canvas');
+let hasRendered = false;
+
+function fitCanvas() {
+  const wrap = canvas.parentElement;
+  const w = wrap.clientWidth, h = wrap.clientHeight;
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w; canvas.height = h;
+  }
 }
 
 function putPixels(rgba) {
-  const canvas = getCanvas();
-  const ctx    = canvas.getContext('2d');
-  const img    = new ImageData(new Uint8ClampedArray(rgba), canvas.width, canvas.height);
-  ctx.putImageData(img, 0, 0);
+  const ctx = canvas.getContext('2d');
+  ctx.putImageData(new ImageData(new Uint8ClampedArray(rgba), canvas.width, canvas.height), 0, 0);
+  hasRendered = true;
 }
 
-// ─── Pure-JS fractal implementations ─────────────────────────────────────────
-
-// HSL → RGB (h in [0,360), s and l in [0,1])
-function hslToRgb(h, s, l) {
-  const c  = (1 - Math.abs(2 * l - 1)) * s;
-  const h_ = h / 60;
-  const x  = c * (1 - Math.abs((h_ % 2) - 1));
-  let r1 = 0, g1 = 0, b1 = 0;
-  if      (h_ < 1) { r1 = c; g1 = x; }
-  else if (h_ < 2) { r1 = x; g1 = c; }
-  else if (h_ < 3) {          g1 = c; b1 = x; }
-  else if (h_ < 4) {          g1 = x; b1 = c; }
-  else if (h_ < 5) { r1 = x;          b1 = c; }
-  else              { r1 = c;          b1 = x; }
-  const m = l - c / 2;
-  return [
-    Math.round((r1 + m) * 255),
-    Math.round((g1 + m) * 255),
-    Math.round((b1 + m) * 255),
-  ];
+function zoomPreview(focusPx, focusPy, factor) {
+  if (!hasRendered) return;
+  const w = canvas.width, h = canvas.height;
+  const snap = new OffscreenCanvas(w, h);
+  snap.getContext('2d').drawImage(canvas, 0, 0);
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#111'; ctx.fillRect(0, 0, w, h);
+  ctx.save();
+  ctx.translate(focusPx, focusPy);
+  ctx.scale(factor, factor);
+  ctx.translate(-focusPx, -focusPy);
+  ctx.drawImage(snap, 0, 0);
+  ctx.restore();
 }
 
-function iterToRgba(iter, maxIter) {
-  if (iter === maxIter) return [0, 0, 0, 255];
-  const t  = iter / maxIter;
-  const hue = (240 + t * 300) % 360;
-  const l   = 0.1 + 0.5 * Math.sqrt(t);
-  const [r, g, b] = hslToRgb(hue, 1.0, l);
-  return [r, g, b, 255];
+// ─── Render via workers ───────────────────────────────────────────────────────
+function renderWasm(w, h, fractal, xMin, xMax, yMin, yMax, maxIter) {
+  return new Promise((resolve, reject) => {
+    wasmResolve = resolve; // picked up by the persistent onmessage handler above
+    wasmWorker.postMessage({ fractal, width: w, height: h, xMin, xMax, yMin, yMax, maxIter });
+  });
 }
 
-function jsMandelbrot(width, height, xMin, xMax, yMin, yMax, maxIter) {
-  const buf = new Uint8ClampedArray(width * height * 4);
-  const dx = (xMax - xMin) / width;
-  const dy = (yMax - yMin) / height;
+function renderJS(w, h, fractal, xMin, xMax, yMin, yMax, maxIter) {
+  const rowsEach = Math.ceil(h / NUM_JS_WORKERS);
+  const t0 = performance.now();
 
-  for (let py = 0; py < height; py++) {
-    const ci = yMin + py * dy;
-    for (let px = 0; px < width; px++) {
-      const cr = xMin + px * dx;
-      let zr = 0, zi = 0, iter = 0;
-      while (iter < maxIter) {
-        const zr2 = zr * zr, zi2 = zi * zi;
-        if (zr2 + zi2 > 4) break;
-        zi = 2 * zr * zi + ci;
-        zr = zr2 - zi2 + cr;
-        iter++;
-      }
-      const idx = (py * width + px) * 4;
-      const [r, g, b, a] = iterToRgba(iter, maxIter);
-      buf[idx] = r; buf[idx+1] = g; buf[idx+2] = b; buf[idx+3] = a;
+  const promises = jsWorkers.map((worker, i) => {
+    const yStart = i * rowsEach;
+    const yEnd   = Math.min(yStart + rowsEach, h);
+    if (yStart >= h) return null;
+    return new Promise((resolve, reject) => {
+      worker.onmessage = ({ data }) => resolve(data);
+      worker.onerror   = reject;
+      worker.postMessage({ fractal, yStart, yEnd, width: w, height: h, xMin, xMax, yMin, yMax, maxIter });
+    });
+  }).filter(Boolean);
+
+  return Promise.all(promises).then(stripes => {
+    const elapsed = performance.now() - t0;
+    const full = new Uint8ClampedArray(w * h * 4);
+    for (const { buf, yStart, yEnd } of stripes) {
+      full.set(new Uint8ClampedArray(buf).subarray(0, (yEnd - yStart) * w * 4), yStart * w * 4);
     }
-  }
-  return buf;
+    return { rgba: full.buffer, elapsed };
+  });
 }
 
-function jsBurningShip(width, height, xMin, xMax, yMin, yMax, maxIter) {
-  const buf = new Uint8ClampedArray(width * height * 4);
-  const dx = (xMax - xMin) / width;
-  const dy = (yMax - yMin) / height;
+// ─── Render orchestration ─────────────────────────────────────────────────────
+let lastMode   = 'wasm';
+let renderBusy = false;
+let renderTimer = null;
 
-  for (let py = 0; py < height; py++) {
-    const ci = yMin + py * dy;
-    for (let px = 0; px < width; px++) {
-      const cr = xMin + px * dx;
-      let zr = 0, zi = 0, iter = 0;
-      while (iter < maxIter) {
-        const zr2 = zr * zr, zi2 = zi * zi;
-        if (zr2 + zi2 > 4) break;
-        zi = 2 * Math.abs(zr) * Math.abs(zi) + ci;
-        zr = zr2 - zi2 + cr;
-        iter++;
-      }
-      const idx = (py * width + px) * 4;
-      const [r, g, b, a] = iterToRgba(iter, maxIter);
-      buf[idx] = r; buf[idx+1] = g; buf[idx+2] = b; buf[idx+3] = a;
-    }
-  }
-  return buf;
-}
-
-// ─── Render pipeline ──────────────────────────────────────────────────────────
-function showLoading(show) {
-  document.getElementById('loading-overlay').classList.toggle('hidden', !show);
-}
-
-function setButtonsDisabled(disabled) {
-  document.getElementById('btn-wasm').disabled = disabled || !wasmRenderMandelbrot;
-  document.getElementById('btn-js').disabled   = disabled;
-  document.getElementById('btn-reset').disabled = disabled;
-}
-
-function updateBenchmark(wasmMs, jsMs) {
-  const wasmEl    = document.getElementById('wasm-time');
-  const jsEl      = document.getElementById('js-time');
-  const speedupEl = document.getElementById('speedup-text');
-
-  if (wasmMs !== null) wasmEl.textContent = wasmMs.toFixed(1);
-  if (jsMs   !== null) jsEl.textContent   = jsMs.toFixed(1);
-
-  const w = parseFloat(wasmEl.textContent);
-  const j = parseFloat(jsEl.textContent);
-  if (!isNaN(w) && !isNaN(j) && w > 0 && j > 0) {
-    const ratio = j / w;
-    if (ratio > 1.05) {
-      speedupEl.textContent = `Wasm fue ${ratio.toFixed(2)}× más rápido que JS.`;
-    } else if (ratio < 0.95) {
-      speedupEl.textContent = `JS fue ${(w / j).toFixed(2)}× más rápido que Wasm.`;
-    } else {
-      speedupEl.textContent = 'Wasm y JS tuvieron un rendimiento similar.';
-    }
-  }
+function setUI(busy) {
+  document.getElementById('loading-overlay').classList.toggle('hidden', !busy);
+  document.getElementById('btn-wasm').disabled  = busy || !wasmAvail;
+  document.getElementById('btn-js').disabled    = busy;
+  document.getElementById('btn-reset').disabled = busy;
 }
 
 async function doRender(mode) {
-  resizeCanvas();
-  const canvas  = getCanvas();
-  const fractal = document.getElementById('fractal-select').value;
+  if (renderBusy) return;
+  renderBusy = true;
+  lastMode   = mode;
+  fitCanvas();
+  canvas.style.transform = '';
+
   const maxIter = parseInt(document.getElementById('max-iter').value, 10);
   const { xMin, xMax, yMin, yMax } = viewport;
   const w = canvas.width, h = canvas.height;
+  const fractal = getFractal();
 
-  showLoading(true);
-  setButtonsDisabled(true);
-
-  // Yield to browser so the overlay renders before heavy computation starts
+  setUI(true);
   await new Promise(r => setTimeout(r, 16));
 
-  let rgba, elapsed;
+  const result = mode === 'wasm'
+    ? await renderWasm(w, h, fractal, xMin, xMax, yMin, yMax, maxIter)
+    : await renderJS  (w, h, fractal, xMin, xMax, yMin, yMax, maxIter);
 
-  if (mode === 'wasm') {
-    const fn = fractal === 'mandelbrot' ? wasmRenderMandelbrot : wasmRenderBurningShip;
-    const t0 = performance.now();
-    rgba    = fn(w, h, xMin, xMax, yMin, yMax, maxIter);
-    elapsed = performance.now() - t0;
-    updateBenchmark(elapsed, null);
-  } else {
-    const fn = fractal === 'mandelbrot' ? jsMandelbrot : jsBurningShip;
-    const t0 = performance.now();
-    rgba    = fn(w, h, xMin, xMax, yMin, yMax, maxIter);
-    elapsed = performance.now() - t0;
-    updateBenchmark(null, elapsed);
-  }
-
-  putPixels(rgba);
-  showLoading(false);
-  setButtonsDisabled(false);
-  updateViewportInfo();
+  putPixels(result.rgba);
+  setBenchInfo(mode, result.elapsed);
+  updateOverlay();
+  setUI(false);
+  renderBusy = false;
 }
 
-// ─── Zoom on click ────────────────────────────────────────────────────────────
-function handleCanvasClick(e) {
-  const canvas = getCanvas();
-  const rect   = canvas.getBoundingClientRect();
+function autoRender() {
+  doRender(lastMode === 'wasm' && wasmAvail ? 'wasm' : lastMode);
+}
 
-  // Scale from CSS pixels to canvas pixels
-  const scaleX = canvas.width  / rect.width;
-  const scaleY = canvas.height / rect.height;
-  const cx = (e.clientX - rect.left) * scaleX;
-  const cy = (e.clientY - rect.top)  * scaleY;
+function scheduleRender(delay = 350) {
+  clearTimeout(renderTimer);
+  renderTimer = setTimeout(autoRender, delay);
+}
 
-  // Map canvas pixel → complex plane
+// ─── Scroll to zoom ───────────────────────────────────────────────────────────
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+
+  let lines = e.deltaY;
+  if      (e.deltaMode === 0) lines /= 100;
+  else if (e.deltaMode === 2) lines *= 3;
+  lines = Math.max(-2, Math.min(2, lines));
+  if (Math.abs(lines) < 0.001) return;
+
+  const factor = Math.pow(1.5, -lines);
+  const rect = canvas.getBoundingClientRect();
+  const px = e.clientX - rect.left;
+  const py = e.clientY - rect.top;
+
+  const fx = px / canvas.width, fy = py / canvas.height;
   const { xMin, xMax, yMin, yMax } = viewport;
-  const realCenter = xMin + (cx / canvas.width)  * (xMax - xMin);
-  const imagCenter = yMin + (cy / canvas.height) * (yMax - yMin);
+  const rC = xMin + fx * (xMax - xMin);
+  const iC = yMin + fy * (yMax - yMin);
+  const nw = (xMax - xMin) / factor;
+  const nh = (yMax - yMin) / factor;
+  viewport = { xMin: rC - fx*nw, xMax: rC + (1-fx)*nw, yMin: iC - fy*nh, yMax: iC + (1-fy)*nh };
 
-  // Zoom 2×: halve the span around the clicked point
-  const halfW = (xMax - xMin) / 4;
-  const halfH = (yMax - yMin) / 4;
+  zoomPreview(px, py, factor);
+  updateOverlay();
+  scheduleRender(350);
+}, { passive: false });
 
-  viewport = {
-    xMin: realCenter - halfW,
-    xMax: realCenter + halfW,
-    yMin: imagCenter - halfH,
-    yMax: imagCenter + halfH,
-  };
+// ─── Drag to pan ──────────────────────────────────────────────────────────────
+let pan = { active: false, x0: 0, y0: 0, dx: 0, dy: 0 };
 
-  updateViewportInfo();
-}
+canvas.addEventListener('mousedown', e => {
+  pan = { active: true, x0: e.clientX, y0: e.clientY, dx: 0, dy: 0 };
+  canvas.classList.add('panning');
+});
+
+window.addEventListener('mousemove', e => {
+  if (!pan.active) return;
+  pan.dx = e.clientX - pan.x0;
+  pan.dy = e.clientY - pan.y0;
+  canvas.style.transform = `translate(${pan.dx}px, ${pan.dy}px)`;
+});
+
+window.addEventListener('mouseup', () => {
+  if (!pan.active) return;
+  pan.active = false;
+  canvas.classList.remove('panning');
+  if (Math.abs(pan.dx) > 3 || Math.abs(pan.dy) > 3) {
+    const rect = canvas.getBoundingClientRect();
+    const { xMin, xMax, yMin, yMax } = viewport;
+    const cx = pan.dx * (xMax - xMin) / rect.width;
+    const cy = pan.dy * (yMax - yMin) / rect.height;
+    viewport.xMin -= cx; viewport.xMax -= cx;
+    viewport.yMin -= cy; viewport.yMax -= cy;
+    autoRender();
+  } else {
+    canvas.style.transform = '';
+  }
+});
+
+// ─── Double-click zoom ────────────────────────────────────────────────────────
+canvas.addEventListener('dblclick', e => {
+  const rect = canvas.getBoundingClientRect();
+  const px = e.clientX - rect.left, py = e.clientY - rect.top;
+  const fx = px / canvas.width,    fy = py / canvas.height;
+  const { xMin, xMax, yMin, yMax } = viewport;
+  const rC = xMin + fx * (xMax - xMin);
+  const iC = yMin + fy * (yMax - yMin);
+  const nw = (xMax - xMin) / 2, nh = (yMax - yMin) / 2;
+  viewport = { xMin: rC - fx*nw, xMax: rC + (1-fx)*nw, yMin: iC - fy*nh, yMax: iC + (1-fy)*nh };
+  zoomPreview(px, py, 2);
+  updateOverlay();
+  scheduleRender(80);
+});
+
+canvas.addEventListener('selectstart', e => e.preventDefault());
+
+// ─── Window resize ────────────────────────────────────────────────────────────
+let resizeTimer = null;
+window.addEventListener('resize', () => {
+  fitCanvas();
+  if (hasRendered) { clearTimeout(resizeTimer); resizeTimer = setTimeout(autoRender, 400); }
+});
 
 // ─── Boot ─────────────────────────────────────────────────────────────────────
 document.addEventListener('DOMContentLoaded', () => {
-  // Disable wasm button until module loads
   document.getElementById('btn-wasm').disabled = true;
-
-  // Sync iter slider label
-  const iterSlider = document.getElementById('max-iter');
-  const iterLabel  = document.getElementById('iter-value');
-  iterSlider.addEventListener('input', () => { iterLabel.textContent = iterSlider.value; });
-
-  // Reset viewport when fractal type changes
-  document.getElementById('fractal-select').addEventListener('change', () => {
-    resetViewport();
+  document.getElementById('max-iter').addEventListener('input', e => {
+    document.getElementById('iter-value').textContent = e.target.value;
   });
-
+  document.getElementById('fractal-select').addEventListener('change', () => { resetViewport(); autoRender(); });
   document.getElementById('btn-wasm').addEventListener('click',  () => doRender('wasm'));
   document.getElementById('btn-js').addEventListener('click',    () => doRender('js'));
   document.getElementById('btn-reset').addEventListener('click', () => {
-    resetViewport();
+    clearTimeout(renderTimer); canvas.style.transform = ''; resetViewport();
   });
 
-  getCanvas().addEventListener('click', handleCanvasClick);
-
+  fitCanvas();
   resetViewport();
-  loadWasm();
+  initWorkers(); // spawns all workers immediately so they're warm by first render
 });

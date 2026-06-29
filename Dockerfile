@@ -10,16 +10,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Add the wasm compilation target
 RUN rustup target add wasm32-unknown-unknown
 
-# Install wasm-pack (downloads and manages wasm-bindgen-cli automatically)
-RUN cargo install wasm-pack
+# Download pre-built wasm-pack binary (~10 s) instead of compiling from source (~2 min)
+RUN curl -sSf https://rustwasm.github.io/wasm-pack/installer/init.sh | sh
 
 WORKDIR /app
 
-# Copy manifest first so Docker can cache the dependency download layer.
-# The dummy lib.rs lets `cargo fetch` resolve deps without the real source.
+# Pre-compile dependencies before copying source so this layer is cached.
+# Using ; (not &&) so rm runs even if cargo build fails on the dummy source.
 COPY Cargo.toml ./
-RUN mkdir src && echo 'pub fn _dummy() {}' > src/lib.rs && \
-    cargo fetch && \
+RUN mkdir src && echo 'pub fn _dummy() {}' > src/lib.rs ; \
+    cargo build --target wasm32-unknown-unknown --release ; \
     rm -rf src
 
 # Now copy the real source and build

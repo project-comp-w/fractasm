@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Fractal Explorer — Wasm vs JS</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header>
+    <h1>Fractal Explorer</h1>
+    <p class="subtitle">WebAssembly (Rust) vs JavaScript puro — CS3402 Compiladores</p>
+  </header>
+
+  <main>
+    <section class="controls">
+      <div class="control-group">
+        <label for="fractal-select">Fractal</label>
+        <select id="fractal-select">
+          <option value="mandelbrot">Mandelbrot</option>
+          <option value="burning_ship">Burning Ship</option>
+        </select>
+      </div>
+
+      <div class="control-group">
+        <label for="max-iter">Max iteraciones: <span id="iter-value">200</span></label>
+        <input type="range" id="max-iter" min="50" max="1000" value="200" step="10" />
+      </div>
+
+      <div class="control-group">
+        <label for="width-input">Ancho</label>
+        <input type="number" id="width-input" value="800" min="100" max="1920" step="50" />
+      </div>
+
+      <div class="control-group">
+        <label for="height-input">Alto</label>
+        <input type="number" id="height-input" value="600" min="100" max="1080" step="50" />
+      </div>
+
+      <div class="button-row">
+        <button id="btn-wasm" class="btn btn-primary">Renderizar con Wasm</button>
+        <button id="btn-js" class="btn btn-secondary">Renderizar con JS</button>
+        <button id="btn-reset" class="btn btn-outline">Reset vista</button>
+      </div>
+    </section>
+
+    <section class="canvas-area">
+      <div class="canvas-wrapper">
+        <canvas id="fractal-canvas" width="800" height="600"></canvas>
+        <div id="loading-overlay" class="hidden">Renderizando…</div>
+      </div>
+      <p class="zoom-hint">Click en el canvas para hacer zoom 2× centrado en ese punto</p>
+    </section>
+
+    <section class="benchmark">
+      <h2>Benchmark</h2>
+      <div class="bench-cards">
+        <div class="bench-card wasm-card">
+          <div class="bench-label">WebAssembly (Rust)</div>
+          <div class="bench-time" id="wasm-time">—</div>
+          <div class="bench-unit">ms</div>
+        </div>
+        <div class="bench-vs">vs</div>
+        <div class="bench-card js-card">
+          <div class="bench-label">JavaScript puro</div>
+          <div class="bench-time" id="js-time">—</div>
+          <div class="bench-unit">ms</div>
+        </div>
+      </div>
+      <p id="speedup-text" class="speedup-text"></p>
+    </section>
+
+    <section class="viewport-info">
+      <h2>Vista actual</h2>
+      <div class="info-grid">
+        <span>x_min:</span><span id="info-xmin">—</span>
+        <span>x_max:</span><span id="info-xmax">—</span>
+        <span>y_min:</span><span id="info-ymin">—</span>
+        <span>y_max:</span><span id="info-ymax">—</span>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="main.js"></script>
+</body>
+</html>

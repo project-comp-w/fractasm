@@ -1,0 +1,7 @@
+services:
+  fractal-explorer:
+    build: .
+    ports:
+      - "8080:80"
+    # Rebuild the image when source files change:
+    #   docker compose up --build

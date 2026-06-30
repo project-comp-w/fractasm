@@ -135,3 +135,76 @@ canvas.panning { cursor: grabbing; }
 }
 
 .hidden { display: none !important; }
+
+/* ── Benchmark panel ─────────────────────────────────────────────────────── */
+#bench-panel {
+  position: absolute;
+  top: 0.6rem;
+  right: 0.6rem;
+  background: rgba(0, 0, 0, 0.78);
+  backdrop-filter: blur(6px);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 6px;
+  padding: 0.5rem 0.7rem;
+  min-width: 200px;
+  font-size: 0.75rem;
+  font-family: 'Consolas', 'Fira Mono', monospace;
+  pointer-events: none;
+}
+
+.bp-title {
+  font-size: 0.62rem;
+  color: #555;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  margin-bottom: 0.35rem;
+}
+
+.bp-row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin: 0.22rem 0;
+}
+
+.bp-lbl {
+  width: 3.6rem;
+  color: #888;
+  flex-shrink: 0;
+  font-size: 0.72rem;
+}
+
+.bp-bar-wrap {
+  flex: 1;
+  background: rgba(255, 255, 255, 0.07);
+  border-radius: 2px;
+  height: 7px;
+  overflow: hidden;
+  min-width: 50px;
+}
+
+.bp-bar {
+  height: 100%;
+  width: 0%;
+  border-radius: 2px;
+  transition: width 0.35s ease;
+}
+
+.bp-val {
+  width: 5rem;
+  text-align: right;
+  color: #d1d5db;
+  font-variant-numeric: tabular-nums;
+}
+
+.bp-divider {
+  height: 1px;
+  background: rgba(255, 255, 255, 0.08);
+  margin: 0.38rem 0 0.3rem;
+}
+
+.bp-verdict {
+  color: #fde68a;
+  font-size: 0.71rem;
+  text-align: center;
+}

@@ -53,21 +53,41 @@ function updateOverlay() {
 }
 
 // ─── Benchmark display ────────────────────────────────────────────────────────
-const bench = { wasm: null, js: null };
+const bench = { wasm: null, js: null, js1: null };
 const HINT  = `scroll → zoom  ·  arrastrar → pan  ·  doble clic → zoom 2×`;
+
+const MODE_META = {
+  wasm: { row: 'brow-wasm', bar: 'bbar-wasm', val: 'bval-wasm' },
+  js1:  { row: 'brow-js1',  bar: 'bbar-js1',  val: 'bval-js1'  },
+  js:   { row: 'brow-jsN',  bar: 'bbar-jsN',  val: 'bval-jsN'  },
+};
 
 function setBenchInfo(mode, ms) {
   bench[mode] = ms;
-  const parts = [];
-  if (bench.wasm !== null) parts.push(`wasm ${bench.wasm.toFixed(1)} ms`);
-  if (bench.js   !== null) parts.push(`js ${bench.js.toFixed(1)} ms (${NUM_JS_WORKERS} workers)`);
-  if (bench.wasm !== null && bench.js !== null) {
-    const r = bench.js / bench.wasm;
-    if      (r > 1.05) parts.push(`${r.toFixed(2)}× más rápido con wasm`);
-    else if (r < 0.95) parts.push(`${(1/r).toFixed(2)}× más rápido con js`);
-    else               parts.push('rendimiento similar');
+
+  // Show panel and reveal this mode's row
+  document.getElementById('bench-panel').classList.remove('hidden');
+  const { row, val } = MODE_META[mode];
+  document.getElementById(row).classList.remove('hidden');
+  document.getElementById(val).textContent = ms.toFixed(1) + ' ms';
+
+  // Proportional bars: fastest mode fills 100%, others scale relative to it
+  const active = Object.entries(bench).filter(([, v]) => v !== null);
+  const maxMs  = Math.max(...active.map(([, v]) => v));
+  for (const [m, t] of active) {
+    document.getElementById(MODE_META[m].bar).style.width = (t / maxMs * 100) + '%';
   }
-  document.getElementById('bench-info').textContent = parts.join('  ·  ');
+
+  // Verdict: wasm vs js(1) — equal threading, fair comparison
+  if (bench.wasm !== null && bench.js1 !== null) {
+    const r = bench.js1 / bench.wasm;
+    const verdict = document.getElementById('bp-verdict');
+    document.getElementById('bp-divider').classList.remove('hidden');
+    verdict.classList.remove('hidden');
+    if      (r > 1.05) verdict.textContent = `wasm es ${r.toFixed(2)}× más rápido`;
+    else if (r < 0.95) verdict.textContent = `js (1) es ${(1/r).toFixed(2)}× más rápido`;
+    else               verdict.textContent = 'rendimiento similar';
+  }
 }
 
 // ─── Canvas ───────────────────────────────────────────────────────────────────
@@ -111,11 +131,12 @@ function renderWasm(w, h, xMin, xMax, yMin, yMax, maxIter) {
   });
 }
 
-function renderJS(w, h, xMin, xMax, yMin, yMax, maxIter) {
-  const rowsEach = Math.ceil(h / NUM_JS_WORKERS);
+function renderJS(w, h, xMin, xMax, yMin, yMax, maxIter, numWorkers = NUM_JS_WORKERS) {
+  const n = Math.min(numWorkers, jsWorkers.length);
+  const rowsEach = Math.ceil(h / n);
   const t0 = performance.now();
 
-  const promises = jsWorkers.map((worker, i) => {
+  const promises = jsWorkers.slice(0, n).map((worker, i) => {
     const yStart = i * rowsEach;
     const yEnd   = Math.min(yStart + rowsEach, h);
     if (yStart >= h) return null;
@@ -145,6 +166,7 @@ function setUI(busy) {
   document.getElementById('loading-overlay').classList.toggle('hidden', !busy);
   document.getElementById('btn-wasm').disabled  = busy || !wasmAvail;
   document.getElementById('btn-js').disabled    = busy;
+  document.getElementById('btn-js1').disabled   = busy;
   document.getElementById('btn-reset').disabled = busy;
 }
 
@@ -164,7 +186,9 @@ async function doRender(mode) {
 
   const result = mode === 'wasm'
     ? await renderWasm(w, h, xMin, xMax, yMin, yMax, maxIter)
-    : await renderJS  (w, h, xMin, xMax, yMin, yMax, maxIter);
+    : mode === 'js1'
+    ? await renderJS(w, h, xMin, xMax, yMin, yMax, maxIter, 1)
+    : await renderJS(w, h, xMin, xMax, yMin, yMax, maxIter);
 
   putPixels(result.rgba);
   setBenchInfo(mode, result.elapsed);
@@ -272,8 +296,11 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('max-iter').addEventListener('input', e => {
     document.getElementById('iter-value').textContent = e.target.value;
   });
+  document.getElementById('btn-js').textContent    = `js (${NUM_JS_WORKERS})`;
+  document.getElementById('blbl-jsN').textContent  = `js (${NUM_JS_WORKERS})`;
   document.getElementById('btn-wasm').addEventListener('click',  () => doRender('wasm'));
   document.getElementById('btn-js').addEventListener('click',    () => doRender('js'));
+  document.getElementById('btn-js1').addEventListener('click',   () => doRender('js1'));
   document.getElementById('btn-reset').addEventListener('click', () => {
     clearTimeout(renderTimer); canvas.style.transform = ''; resetViewport();
   });

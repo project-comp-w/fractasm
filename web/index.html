@@ -21,13 +21,36 @@
     <div class="sep"></div>
 
     <button id="btn-wasm">wasm</button>
-    <button id="btn-js">js</button>
+    <button id="btn-js">js (N)</button>
+    <button id="btn-js1">js (1)</button>
     <button id="btn-reset">reset</button>
   </div>
 
   <div class="canvas-wrap">
     <canvas id="fractal-canvas"></canvas>
     <div id="loading-overlay" class="hidden">renderizando…</div>
+
+    <div id="bench-panel" class="hidden">
+      <div class="bp-title">benchmark</div>
+      <div class="bp-row hidden" id="brow-wasm">
+        <span class="bp-lbl">wasm</span>
+        <div class="bp-bar-wrap"><div class="bp-bar" id="bbar-wasm" style="background:#38bdf8"></div></div>
+        <span class="bp-val" id="bval-wasm"></span>
+      </div>
+      <div class="bp-row hidden" id="brow-js1">
+        <span class="bp-lbl">js (1)</span>
+        <div class="bp-bar-wrap"><div class="bp-bar" id="bbar-js1" style="background:#fb923c"></div></div>
+        <span class="bp-val" id="bval-js1"></span>
+      </div>
+      <div class="bp-row hidden" id="brow-jsN">
+        <span class="bp-lbl" id="blbl-jsN">js (N)</span>
+        <div class="bp-bar-wrap"><div class="bp-bar" id="bbar-jsN" style="background:#4ade80"></div></div>
+        <span class="bp-val" id="bval-jsN"></span>
+      </div>
+      <div class="bp-divider hidden" id="bp-divider"></div>
+      <div class="bp-verdict hidden" id="bp-verdict"></div>
+    </div>
+
     <div class="overlay">
       <span id="bench-info">scroll → zoom  ·  arrastrar → pan  ·  doble clic → zoom 2×</span>
       <span id="viewport-info"></span>

@@ -37,17 +37,12 @@ function initWorkers() {
 }
 
 // ─── Viewport ─────────────────────────────────────────────────────────────────
-const DEFAULTS = {
-  mandelbrot:   { xMin: -2.5, xMax: 1.0,  yMin: -1.2, yMax: 1.2  },
-  burning_ship: { xMin: -2.5, xMax: 1.5,  yMin: -2.0, yMax: 0.5  },
-};
+const DEFAULT_VIEWPORT = { xMin: -2.5, xMax: 1.0, yMin: -1.2, yMax: 1.2 };
 
-let viewport = { ...DEFAULTS.mandelbrot };
-
-function getFractal() { return document.getElementById('fractal-select').value; }
+let viewport = { ...DEFAULT_VIEWPORT };
 
 function resetViewport() {
-  viewport = { ...DEFAULTS[getFractal()] };
+  viewport = { ...DEFAULT_VIEWPORT };
   updateOverlay();
 }
 
@@ -109,14 +104,14 @@ function zoomPreview(focusPx, focusPy, factor) {
 }
 
 // ─── Render via workers ───────────────────────────────────────────────────────
-function renderWasm(w, h, fractal, xMin, xMax, yMin, yMax, maxIter) {
+function renderWasm(w, h, xMin, xMax, yMin, yMax, maxIter) {
   return new Promise((resolve, reject) => {
     wasmResolve = resolve; // picked up by the persistent onmessage handler above
-    wasmWorker.postMessage({ fractal, width: w, height: h, xMin, xMax, yMin, yMax, maxIter });
+    wasmWorker.postMessage({ width: w, height: h, xMin, xMax, yMin, yMax, maxIter });
   });
 }
 
-function renderJS(w, h, fractal, xMin, xMax, yMin, yMax, maxIter) {
+function renderJS(w, h, xMin, xMax, yMin, yMax, maxIter) {
   const rowsEach = Math.ceil(h / NUM_JS_WORKERS);
   const t0 = performance.now();
 
@@ -127,7 +122,7 @@ function renderJS(w, h, fractal, xMin, xMax, yMin, yMax, maxIter) {
     return new Promise((resolve, reject) => {
       worker.onmessage = ({ data }) => resolve(data);
       worker.onerror   = reject;
-      worker.postMessage({ fractal, yStart, yEnd, width: w, height: h, xMin, xMax, yMin, yMax, maxIter });
+      worker.postMessage({ yStart, yEnd, width: w, height: h, xMin, xMax, yMin, yMax, maxIter });
     });
   }).filter(Boolean);
 
@@ -163,14 +158,13 @@ async function doRender(mode) {
   const maxIter = parseInt(document.getElementById('max-iter').value, 10);
   const { xMin, xMax, yMin, yMax } = viewport;
   const w = canvas.width, h = canvas.height;
-  const fractal = getFractal();
 
   setUI(true);
   await new Promise(r => setTimeout(r, 16));
 
   const result = mode === 'wasm'
-    ? await renderWasm(w, h, fractal, xMin, xMax, yMin, yMax, maxIter)
-    : await renderJS  (w, h, fractal, xMin, xMax, yMin, yMax, maxIter);
+    ? await renderWasm(w, h, xMin, xMax, yMin, yMax, maxIter)
+    : await renderJS  (w, h, xMin, xMax, yMin, yMax, maxIter);
 
   putPixels(result.rgba);
   setBenchInfo(mode, result.elapsed);
@@ -278,7 +272,6 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('max-iter').addEventListener('input', e => {
     document.getElementById('iter-value').textContent = e.target.value;
   });
-  document.getElementById('fractal-select').addEventListener('change', () => { resetViewport(); autoRender(); });
   document.getElementById('btn-wasm').addEventListener('click',  () => doRender('wasm'));
   document.getElementById('btn-js').addEventListener('click',    () => doRender('js'));
   document.getElementById('btn-reset').addEventListener('click', () => {

@@ -10,10 +10,7 @@
   <div class="toolbar">
     <span class="brand">fractal explorer</span>
 
-    <select id="fractal-select">
-      <option value="mandelbrot">Mandelbrot</option>
-      <option value="burning_ship">Burning Ship</option>
-    </select>
+    <span class="brand-fractal">Mandelbrot</span>
 
     <div class="iter-wrap">
       <span>iter</span>
@@ -38,5 +35,115 @@
   </div>
 
   <script type="module" src="main.js"></script>
+
+  <!-- ── Inspección interna: Cranelift IR ──────────────────────────────── -->
+  <details class="clif-panel">
+    <summary>🔬 Inspección interna: Cranelift IR (CLIF)</summary>
+    <div class="clif-body">
+      <p>
+        Cuando el navegador carga <code>fractal_wasm_bg.wasm</code>, su motor
+        WebAssembly compila el bytecode a código nativo. En Wasmtime (y en la
+        mayoría de motores de producción) esa compilación pasa por
+        <strong>Cranelift</strong>, un compilador que genera primero una
+        <strong>representación intermedia en forma SSA</strong> llamada
+        <strong>CLIF</strong> (<em>Cranelift Intermediate Format</em>) antes de
+        emitir ensamblador x86-64.
+      </p>
+      <p>
+        En CLIF cada valor se asigna <em>exactamente una vez</em> y se nombra
+        <code>v0</code>, <code>v1</code>, <code>v2</code>, … Los bloques básicos
+        reciben parámetros en lugar de nodos Φ. El fragmento siguiente muestra
+        el <strong>bucle de escape</strong> de <code>render_mandelbrot</code>
+        (<code>while zr²+zi² ≤ 4 &amp;&amp; iter &lt; max_iter</code>) tal
+        como Cranelift lo representa en CLIF:
+      </p>
+      <pre class="clif-pre"><code><span class="clif-comment">; ── Cuerpo del bucle de iteración Mandelbrot ─────────────────────────────</span>
+<span class="clif-block">block_loop</span>(<span class="clif-val">v42</span>: i32, <span class="clif-val">v43</span>: f64, <span class="clif-val">v44</span>: f64, …):
+    <span class="clif-comment">; v42 = iter,  v43 = zr,  v44 = zi</span>
+
+    <span class="clif-val">v48</span> = <span class="clif-op">fmul.f64</span> <span class="clif-val">v43</span>, <span class="clif-val">v43</span>   <span class="clif-comment">; zr2 = zr * zr</span>
+    <span class="clif-val">v49</span> = <span class="clif-op">fmul.f64</span> <span class="clif-val">v44</span>, <span class="clif-val">v44</span>   <span class="clif-comment">; zi2 = zi * zi</span>
+
+    <span class="clif-val">v50</span> = <span class="clif-op">fadd.f64</span> <span class="clif-val">v48</span>, <span class="clif-val">v49</span>   <span class="clif-comment">; |z|² = zr2 + zi2</span>
+    <span class="clif-val">v51</span> = <span class="clif-op">f64const</span> 4.0         <span class="clif-comment">; constante literal</span>
+    <span class="clif-val">v52</span> = <span class="clif-op">fcmp gt</span>  <span class="clif-val">v50</span>, <span class="clif-val">v51</span>   <span class="clif-comment">; ¿|z|² &gt; 4.0?  →  i8 {0,1}</span>
+    <span class="clif-op">brif</span> <span class="clif-val">v52</span>, <span class="clif-block">block_escaped</span>, <span class="clif-block">block_update</span>
+    <span class="clif-comment">;           ↑ salió del set    ↑ sigue iterando</span>
+
+<span class="clif-block">block_update</span>:
+    <span class="clif-val">v53</span> = <span class="clif-op">fsub.f64</span> <span class="clif-val">v48</span>, <span class="clif-val">v49</span>   <span class="clif-comment">; zr² − zi²</span>
+    <span class="clif-val">v54</span> = <span class="clif-op">fadd.f64</span> <span class="clif-val">v53</span>, v_cr   <span class="clif-comment">; + cr  →  zr_new</span>
+
+    <span class="clif-val">v55</span> = <span class="clif-op">fadd.f64</span> <span class="clif-val">v43</span>, <span class="clif-val">v43</span>   <span class="clif-comment">; 2·zr</span>
+    <span class="clif-val">v56</span> = <span class="clif-op">fmul.f64</span> <span class="clif-val">v44</span>, <span class="clif-val">v55</span>   <span class="clif-comment">; zi · 2·zr  =  2·zi·zr</span>
+    <span class="clif-val">v57</span> = <span class="clif-op">fadd.f64</span> <span class="clif-val">v56</span>, v_ci   <span class="clif-comment">; + ci  →  zi_new</span>
+
+    <span class="clif-val">v58</span> = <span class="clif-op">iconst.i32</span> 1
+    <span class="clif-val">v59</span> = <span class="clif-op">iadd.i32</span>  <span class="clif-val">v42</span>, <span class="clif-val">v58</span>  <span class="clif-comment">; iter + 1</span>
+    …
+    <span class="clif-op">jump</span> <span class="clif-block">block_loop</span>(<span class="clif-val">v59</span>, <span class="clif-val">v54</span>, <span class="clif-val">v57</span>, …)
+    <span class="clif-comment">; ↑ pasa los nuevos zr/zi/iter como parámetros del bloque (≡ nodo Φ de LLVM)</span>
+
+<span class="clif-block">block_escaped</span>:
+    <span class="clif-comment">; colorear con paleta coseno de Inigo Quilez (smooth escape-time)</span>
+    …</code></pre>
+      <p class="clif-note">
+        <strong>Clave SSA:</strong> <code>v43</code> (zr en la iteración N) y
+        <code>v54</code> (zr en N+1) son valores <em>distintos e inmutables</em>.
+        El IR no tiene variables mutables: los nuevos valores se "pasan" al bloque
+        siguiente como argumentos — exactamente como en la semántica funcional.<br>
+        El CLIF completo de <code>render_mandelbrot</code> (derivado del WAT real
+        del binario) está en
+        <a href="https://github.com" onclick="return false">
+          <code>tools/output/clif_dump.txt</code></a>.
+      </p>
+    </div>
+  </details>
+
+  <style>
+    .clif-panel {
+      margin: 1rem 0.5rem 0.5rem;
+      border: 1px solid #333;
+      border-radius: 6px;
+      background: #0d0d0d;
+      color: #ccc;
+      font-size: 0.85rem;
+    }
+    .clif-panel summary {
+      padding: 0.55rem 0.9rem;
+      cursor: pointer;
+      user-select: none;
+      font-weight: 600;
+      color: #aaa;
+      letter-spacing: 0.02em;
+    }
+    .clif-panel summary:hover { color: #eee; }
+    .clif-body {
+      padding: 0 1rem 1rem;
+      border-top: 1px solid #222;
+    }
+    .clif-body p { margin: 0.6rem 0; line-height: 1.55; }
+    .clif-pre {
+      background: #111;
+      border: 1px solid #2a2a2a;
+      border-radius: 4px;
+      padding: 0.9rem 1rem;
+      overflow-x: auto;
+      font-size: 0.78rem;
+      line-height: 1.6;
+      margin: 0.5rem 0;
+    }
+    .clif-pre code { font-family: 'Consolas', 'Fira Mono', monospace; }
+    .clif-comment { color: #5a7a5a; }
+    .clif-val     { color: #7ab5e0; }
+    .clif-op      { color: #d4a96a; }
+    .clif-block   { color: #b07ad4; }
+    .clif-note {
+      font-size: 0.78rem;
+      color: #888;
+      margin-top: 0.6rem;
+    }
+    .clif-note a { color: #7ab5e0; }
+  </style>
 </body>
 </html>

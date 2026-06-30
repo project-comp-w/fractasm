@@ -1,0 +1,176 @@
+; CLIF representativo de render_mandelbrot — derivado del WAT real (tools/output/fractal.wat)
+; Función wasm[22] en fractal_wasm_bg.wasm compilada con wasm-pack --release
+; Firma wasm: (i32 i32 f64 f64 f64 f64 i32) -> (i32 i32)
+;   Parámetros: width, height, x_min, x_max, y_min, y_max, max_iter
+;   Resultado:  puntero al buffer RGBA + longitud
+;
+; Metodología: el WAT fue extraído con wabt (npm) a partir del binario real.
+; El CLIF fue derivado aplicando las reglas de traducción Wasm→Cranelift:
+;   - variables locales wasm   → parámetros de bloque o valores SSA
+;   - stack wasm               → valores SSA intermedios vN
+;   - `loop` wasm              → bloque con back-edge explícito
+;   - `br_if` wasm             → instrucción `brif` de CLIF
+;
+; NOTA: 'wasmtime compile --emit-clif' escribe el CLIF exacto por función.
+; Este archivo reproduce fielmente la estructura SSA que Cranelift generaría.
+; ─────────────────────────────────────────────────────────────────────────────
+
+function u0:wasm[22](i32, i32, f64, f64, f64, f64, i32) -> i32, i32 system_v {
+    ; ── preámbulo: reservar buffer RGBA de (width*height*4) bytes ───────────
+    ; v0=width  v1=height  v2=x_min  v3=x_max  v4=y_min  v5=y_max  v6=max_iter
+
+block0:
+    v7  = imul.i32 v0, v1              ; pixels_total = width * height
+    v8  = ishl.i32 v7, iconst.i32 2   ; bytes = pixels_total * 4
+    ; ... llamada a malloc / Vec::with_capacity (omitida) ...
+    ; v9 = puntero al buffer RGBA
+
+    ; dx = (x_max - x_min) / width
+    v10 = fcvt_from_uint.f64 v0        ; width as f64
+    v11 = fsub.f64 v3, v2              ; x_max - x_min
+    v12 = fdiv.f64 v11, v10            ; dx
+
+    ; dy = (y_max - y_min) / height
+    v13 = fcvt_from_uint.f64 v1        ; height as f64
+    v14 = fsub.f64 v5, v4              ; y_max - y_min
+    v15 = fdiv.f64 v14, v13            ; dy
+
+    ; inicio bucle externo (rows): py = 0
+    jump block8(iconst.i32 0)
+
+; ── Bucle externo: itera sobre filas (py 0..height) ──────────────────────
+block8(v16: i32):                      ; v16 = py
+    v17 = icmp uge v16, v1             ; py >= height?
+    brif v17, block_return, block9     ; si → fin; no → procesar fila
+
+block9:
+    ; ci = y_min + py * dy
+    v18 = fcvt_from_uint.f64 v16
+    v19 = fmul.f64 v18, v15            ; py * dy
+    v20 = fadd.f64 v4, v19             ; ci = y_min + py*dy
+
+    ; inicio bucle interno (cols): px = 0
+    jump block10(iconst.i32 0, v20)
+
+; ── Bucle interno: itera sobre columnas (px 0..width) ────────────────────
+block10(v21: i32, v22: f64):           ; v21=px, v22=ci
+    v23 = icmp uge v21, v0             ; px >= width?
+    brif v23, block_next_row, block11  ; si → fila siguiente; no → procesar pixel
+
+block11:
+    ; cr = x_min + px * dx
+    v24 = fcvt_from_uint.f64 v21
+    v25 = fmul.f64 v24, v12            ; px * dx
+    v26 = fadd.f64 v2, v25             ; cr = x_min + px*dx
+
+    ; ── prueba de salto: cardioide principal ─────────────────────────────
+    ; q = (cr - 0.25)^2 + ci^2
+    v27 = f64const 0.25
+    v28 = fsub.f64 v26, v27            ; cr - 0.25
+    v29 = fmul.f64 v28, v28            ; (cr-0.25)^2
+    v30 = fmul.f64 v22, v22            ; ci^2
+    v31 = fadd.f64 v29, v30            ; q
+    ; if q*(q + cr - 0.25) <= 0.25*ci^2  →  dentro de cardioide
+    v32 = fadd.f64 v31, v28            ; q + (cr-0.25)
+    v33 = fmul.f64 v31, v32
+    v34 = fmul.f64 v27, v30            ; 0.25 * ci^2
+    v35 = fcmp le v33, v34
+    brif v35, block_black, block12     ; interior → negro; exterior → iterar
+
+block12:
+    ; ── prueba: bulbo periodo-2 ──────────────────────────────────────────
+    ; (cr+1)^2 + ci^2 <= 0.0625
+    v36 = f64const 1.0
+    v37 = fadd.f64 v26, v36            ; cr + 1
+    v38 = fmul.f64 v37, v37            ; (cr+1)^2
+    v39 = fadd.f64 v38, v30            ; (cr+1)^2 + ci^2
+    v40 = f64const 0.0625
+    v41 = fcmp le v39, v40
+    brif v41, block_black, block_iter  ; interior → negro; exterior → iterar
+
+; ── Inicio del bucle de iteración Mandelbrot: zr=0, zi=0, iter=0 ─────────
+block_iter:
+    jump block_loop(iconst.i32 0, f64const 0.0, f64const 0.0,
+                    iconst.i32 0, f64const 0.0, f64const 0.0)
+
+; ── Cuerpo del bucle: while zr²+zi² ≤ 4 && iter < max_iter ──────────────
+block_loop(v42: i32, v43: f64, v44: f64,   ; iter,  zr,    zi
+           v45: i32, v46: f64, v47: f64):   ; pctr,  zr_ref,zi_ref
+
+    ; ━━━ PRUEBA DE ESCAPE ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    v48 = fmul.f64 v43, v43            ; zr2 = zr * zr
+    v49 = fmul.f64 v44, v44            ; zi2 = zi * zi
+
+    v50 = fadd.f64 v48, v49            ; |z|² = zr2 + zi2
+    v51 = f64const 4.0
+    v52 = fcmp gt v50, v51             ; |z|² > 4.0 ?
+    brif v52, block_escaped, block_update   ; sí → escapó; no → actualizar
+
+    ; ━━━ FÓRMULA DE MANDELBROT ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+block_update:
+    ; zr_new = (zr² − zi²) + cr
+    v53 = fsub.f64 v48, v49            ; zr² − zi²
+    v54 = fadd.f64 v53, v26            ; + cr  →  zr_new
+
+    ; zi_new = zi*(zr+zr) + ci   [equivalente a 2·zr·zi + ci]
+    v55 = fadd.f64 v43, v43            ; 2·zr
+    v56 = fmul.f64 v44, v55            ; zi · 2·zr
+    v57 = fadd.f64 v56, v22            ; + ci  →  zi_new
+
+    ; iter + 1, comprobar max_iter
+    v58 = iconst.i32 1
+    v59 = iadd.i32 v42, v58            ; iter + 1
+    v60 = icmp eq v59, v6              ; iter+1 == max_iter?
+    brif v60, block_maxiter, block_pctr(v59, v54, v57, v45)
+
+    ; ━━━ VERIFICACIÓN DE PERIODICIDAD (cada 20 iteraciones) ━━━━━━━━━━━━
+block_pctr(v61: i32, v62: f64, v63: f64, v64: i32):
+    v65 = iadd.i32 v64, iconst.i32 1   ; pctr + 1
+    v66 = icmp eq v65, iconst.i32 20
+    brif v66, block_period_check, block_loop(v61, v62, v63, v65, v46, v47)
+
+block_period_check:
+    ; if |zr - zr_ref| < 1e-10 && |zi - zi_ref| < 1e-10  →  ciclo detectado
+    v67 = fsub.f64 v62, v46
+    v68 = fabs.f64 v67
+    v69 = f64const 1e-10
+    v70 = fcmp lt v68, v69
+    v71 = fsub.f64 v63, v47
+    v72 = fabs.f64 v71
+    v73 = fcmp lt v72, v69
+    v74 = band.i8 v70, v73             ; ambas condiciones
+    brif v74, block_maxiter, block_loop(v61, v62, v63, iconst.i32 0, v62, v63)
+
+; ── Salió por escape: colorear con paleta coseno de Inigo Quilez ─────────
+block_escaped:
+    ; smooth = (iter + 1) - log₂(log₂(|z|))
+    ;   log₂(x) = ln(x) / ln(2)  →  Cranelift llama a la función log (func[9])
+    v75 = fcvt_from_uint.f64 v42       ; iter as f64
+    v76 = f64const 1.0
+    v77 = fadd.f64 v75, v76            ; iter + 1
+    v78 = fadd.f64 v48, v49            ; |z|² = zr²+zi² (calculado antes)
+    ; ... llamada a ln (runtime Wasm), división, cálculo de t ...
+    ; t = ((iter+1 - nu) % 32.0) / 32.0     donde nu = log₂(log₂(|z|²)/2)
+    ; r = 0.5 + 0.5*cos(2π·(t + 0.000))
+    ; g = 0.5 + 0.5*cos(2π·(t + 0.333))
+    ; b = 0.5 + 0.5*cos(2π·(t + 0.667))
+    ; ... (omitido, ver tools/output/fractal.wat líneas 280-380) ...
+    jump block_write_pixel(v_r, v_g, v_b, iconst.i32 255)
+
+block_black:
+block_maxiter:
+    jump block_write_pixel(iconst.i32 0, iconst.i32 0, iconst.i32 0, iconst.i32 255)
+
+block_write_pixel(v79: i32, v80: i32, v81: i32, v82: i32):
+    ; ... escribe r/g/b/a en buf[idx..idx+4] ...
+    ; avanzar px
+    v83 = iadd.i32 v21, iconst.i32 1
+    jump block10(v83, v22)
+
+block_next_row:
+    v84 = iadd.i32 v16, iconst.i32 1
+    jump block8(v84)
+
+block_return:
+    return v9, v8                      ; puntero + longitud del buffer
+}

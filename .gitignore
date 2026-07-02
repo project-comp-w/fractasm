@@ -2,8 +2,8 @@
 /target/
 /tools/target/
 
-# wasm-pack generated output — rebuild with: wasm-pack build --target web --out-dir web/pkg
-/web/pkg/
+# wasm-pack generated output — committed so Vercel can serve without a build step
+# Rebuild locally with: wasm-pack build --target web --out-dir web/pkg --release
 
 # Node (npx serve, etc.) and npm packages
 node_modules/

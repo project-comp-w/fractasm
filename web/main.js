@@ -1,36 +1,39 @@
 // ─── Worker pool ──────────────────────────────────────────────────────────────
 // Workers are created once at boot and reused across renders.
-// Wasm worker: 1 thread (wasm is fast enough; avoids complex shared-memory setup)
-// JS workers:  one per logical CPU core → parallel row stripes → N× speedup
+// Wasm workers: pool of N (same count as JS) — each handles a row stripe
+// JS workers:   same pool size — pure-JS reference for comparison
 
 const NUM_JS_WORKERS = navigator.hardwareConcurrency || 4;
-let wasmWorker    = null;
-let jsWorkers     = [];
-let wasmAvail     = false;
-let wasmResolve   = null; // pending render promise resolver
+let wasmWorkers  = [];
+let jsWorkers    = [];
+let wasmAvail    = false;
+let wasmReadyCnt = 0;
 
 function initWorkers() {
   try {
-    wasmWorker = new Worker('./wasm-worker.js', { type: 'module' });
-
-    // Single persistent handler — routes by message type so it is never overwritten.
-    wasmWorker.onmessage = ({ data }) => {
-      if (data.type === 'ready') {
-        wasmAvail = true;
-        document.getElementById('btn-wasm').disabled = false;
-      } else if (data.type === 'result' && wasmResolve) {
-        const resolve = wasmResolve;
-        wasmResolve = null;
-        resolve(data);
-      }
-    };
-
-    wasmWorker.onerror = () => {
-      wasmAvail = false;
-      document.getElementById('btn-wasm').disabled = true;
-    };
+    wasmWorkers = Array.from({ length: NUM_JS_WORKERS }, () => {
+      const w = new Worker('./wasm-worker.js', { type: 'module' });
+      // Permanent ready-signal handler — does not interfere with per-render onmessage.
+      w.addEventListener('message', ({ data }) => {
+        if (data.type !== 'ready') return;
+        wasmReadyCnt++;
+        if (wasmReadyCnt === 1) {
+          wasmAvail = true;
+          document.getElementById('btn-wasm1').disabled = false;
+          document.getElementById('btn-wasmN').disabled = false;
+        }
+      });
+      w.addEventListener('error', () => {
+        if (wasmReadyCnt === 0) {
+          document.getElementById('btn-wasm1').disabled = true;
+          document.getElementById('btn-wasmN').disabled = true;
+        }
+      });
+      return w;
+    });
   } catch {
-    document.getElementById('btn-wasm').disabled = true;
+    document.getElementById('btn-wasm1').disabled = true;
+    document.getElementById('btn-wasmN').disabled = true;
   }
 
   jsWorkers = Array.from({ length: NUM_JS_WORKERS }, () => new Worker('./js-worker.js'));
@@ -53,13 +56,14 @@ function updateOverlay() {
 }
 
 // ─── Benchmark display ────────────────────────────────────────────────────────
-const bench = { wasm: null, js: null, js1: null };
+const bench = { wasm1: null, wasmN: null, js: null, js1: null };
 const HINT  = `scroll → zoom  ·  arrastrar → pan  ·  doble clic → zoom 2×`;
 
 const MODE_META = {
-  wasm: { row: 'brow-wasm', bar: 'bbar-wasm', val: 'bval-wasm' },
-  js1:  { row: 'brow-js1',  bar: 'bbar-js1',  val: 'bval-js1'  },
-  js:   { row: 'brow-jsN',  bar: 'bbar-jsN',  val: 'bval-jsN'  },
+  wasm1: { row: 'brow-wasm1', bar: 'bbar-wasm1', val: 'bval-wasm1' },
+  wasmN: { row: 'brow-wasmN', bar: 'bbar-wasmN', val: 'bval-wasmN' },
+  js1:   { row: 'brow-js1',   bar: 'bbar-js1',   val: 'bval-js1'   },
+  js:    { row: 'brow-jsN',   bar: 'bbar-jsN',   val: 'bval-jsN'   },
 };
 
 function setBenchInfo(mode, ms) {
@@ -78,15 +82,25 @@ function setBenchInfo(mode, ms) {
     document.getElementById(MODE_META[m].bar).style.width = (t / maxMs * 100) + '%';
   }
 
-  // Verdict: wasm vs js(1) — equal threading, fair comparison
-  if (bench.wasm !== null && bench.js1 !== null) {
-    const r = bench.js1 / bench.wasm;
-    const verdict = document.getElementById('bp-verdict');
+  // Verdicts: N-thread comparison and 1-thread comparison independently
+  const lines = [];
+  if (bench.wasmN !== null && bench.js !== null) {
+    const r = bench.js / bench.wasmN;
+    if      (r > 1.05) lines.push(`wasm(${NUM_JS_WORKERS}) es ${r.toFixed(2)}× más rápido`);
+    else if (r < 0.95) lines.push(`js(${NUM_JS_WORKERS}) es ${(1/r).toFixed(2)}× más rápido`);
+    else               lines.push(`wasm(N) ≈ js(N)`);
+  }
+  if (bench.wasm1 !== null && bench.js1 !== null) {
+    const r = bench.js1 / bench.wasm1;
+    if      (r > 1.05) lines.push(`wasm(1) es ${r.toFixed(2)}× más rápido`);
+    else if (r < 0.95) lines.push(`js(1) es ${(1/r).toFixed(2)}× más rápido`);
+    else               lines.push(`wasm(1) ≈ js(1)`);
+  }
+  if (lines.length > 0) {
     document.getElementById('bp-divider').classList.remove('hidden');
+    const verdict = document.getElementById('bp-verdict');
     verdict.classList.remove('hidden');
-    if      (r > 1.05) verdict.textContent = `wasm es ${r.toFixed(2)}× más rápido`;
-    else if (r < 0.95) verdict.textContent = `js (1) es ${(1/r).toFixed(2)}× más rápido`;
-    else               verdict.textContent = 'rendimiento similar';
+    verdict.innerHTML = lines.join('<br>');
   }
 }
 
@@ -124,10 +138,34 @@ function zoomPreview(focusPx, focusPy, factor) {
 }
 
 // ─── Render via workers ───────────────────────────────────────────────────────
-function renderWasm(w, h, xMin, xMax, yMin, yMax, maxIter) {
-  return new Promise((resolve, reject) => {
-    wasmResolve = resolve; // picked up by the persistent onmessage handler above
-    wasmWorker.postMessage({ width: w, height: h, xMin, xMax, yMin, yMax, maxIter });
+function renderWasm(w, h, xMin, xMax, yMin, yMax, maxIter, numWorkers = 1) {
+  const n        = Math.min(numWorkers, wasmWorkers.length);
+  const rowsEach = Math.ceil(h / n);
+  const t0       = performance.now();
+
+  const promises = wasmWorkers.slice(0, n).map((worker, i) => {
+    const yStart = i * rowsEach;
+    const yEnd   = Math.min(yStart + rowsEach, h);
+    if (yStart >= h) return null;
+    return new Promise((resolve, reject) => {
+      function handler({ data }) {
+        if (data.type !== 'result') return;
+        worker.removeEventListener('message', handler);
+        resolve(data);
+      }
+      worker.addEventListener('message', handler);
+      worker.onerror = reject;
+      worker.postMessage({ yStart, yEnd, width: w, height: h, xMin, xMax, yMin, yMax, maxIter });
+    });
+  }).filter(Boolean);
+
+  return Promise.all(promises).then(stripes => {
+    const elapsed = performance.now() - t0;
+    const full = new Uint8ClampedArray(w * h * 4);
+    for (const { buf, yStart, yEnd } of stripes) {
+      full.set(new Uint8ClampedArray(buf).subarray(0, (yEnd - yStart) * w * 4), yStart * w * 4);
+    }
+    return { rgba: full.buffer, elapsed };
   });
 }
 
@@ -158,13 +196,14 @@ function renderJS(w, h, xMin, xMax, yMin, yMax, maxIter, numWorkers = NUM_JS_WOR
 }
 
 // ─── Render orchestration ─────────────────────────────────────────────────────
-let lastMode   = 'wasm';
+let lastMode   = 'wasm1';
 let renderBusy = false;
 let renderTimer = null;
 
 function setUI(busy) {
   document.getElementById('loading-overlay').classList.toggle('hidden', !busy);
-  document.getElementById('btn-wasm').disabled  = busy || !wasmAvail;
+  document.getElementById('btn-wasm1').disabled = busy || !wasmAvail;
+  document.getElementById('btn-wasmN').disabled = busy || !wasmAvail;
   document.getElementById('btn-js').disabled    = busy;
   document.getElementById('btn-js1').disabled   = busy;
   document.getElementById('btn-reset').disabled = busy;
@@ -184,8 +223,10 @@ async function doRender(mode) {
   setUI(true);
   await new Promise(r => setTimeout(r, 16));
 
-  const result = mode === 'wasm'
-    ? await renderWasm(w, h, xMin, xMax, yMin, yMax, maxIter)
+  const result = mode === 'wasm1'
+    ? await renderWasm(w, h, xMin, xMax, yMin, yMax, maxIter, 1)
+    : mode === 'wasmN'
+    ? await renderWasm(w, h, xMin, xMax, yMin, yMax, maxIter, NUM_JS_WORKERS)
     : mode === 'js1'
     ? await renderJS(w, h, xMin, xMax, yMin, yMax, maxIter, 1)
     : await renderJS(w, h, xMin, xMax, yMin, yMax, maxIter);
@@ -198,7 +239,8 @@ async function doRender(mode) {
 }
 
 function autoRender() {
-  doRender(lastMode === 'wasm' && wasmAvail ? 'wasm' : lastMode);
+  const isWasm = lastMode === 'wasm1' || lastMode === 'wasmN';
+  doRender(isWasm && !wasmAvail ? 'js' : lastMode);
 }
 
 function scheduleRender(delay = 350) {
@@ -292,13 +334,17 @@ window.addEventListener('resize', () => {
 
 // ─── Boot ─────────────────────────────────────────────────────────────────────
 document.addEventListener('DOMContentLoaded', () => {
-  document.getElementById('btn-wasm').disabled = true;
+  document.getElementById('btn-wasm1').disabled = true;
+  document.getElementById('btn-wasmN').disabled = true;
   document.getElementById('max-iter').addEventListener('input', e => {
     document.getElementById('iter-value').textContent = e.target.value;
   });
-  document.getElementById('btn-js').textContent    = `js (${NUM_JS_WORKERS})`;
-  document.getElementById('blbl-jsN').textContent  = `js (${NUM_JS_WORKERS})`;
-  document.getElementById('btn-wasm').addEventListener('click',  () => doRender('wasm'));
+  document.getElementById('btn-js').textContent     = `js (${NUM_JS_WORKERS})`;
+  document.getElementById('blbl-jsN').textContent   = `js (${NUM_JS_WORKERS})`;
+  document.getElementById('btn-wasmN').textContent  = `wasm (${NUM_JS_WORKERS})`;
+  document.getElementById('blbl-wasmN').textContent = `wasm (${NUM_JS_WORKERS})`;
+  document.getElementById('btn-wasm1').addEventListener('click', () => doRender('wasm1'));
+  document.getElementById('btn-wasmN').addEventListener('click', () => doRender('wasmN'));
   document.getElementById('btn-js').addEventListener('click',    () => doRender('js'));
   document.getElementById('btn-js1').addEventListener('click',   () => doRender('js1'));
   document.getElementById('btn-reset').addEventListener('click', () => {
